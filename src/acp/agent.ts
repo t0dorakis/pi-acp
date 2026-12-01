@@ -58,6 +58,19 @@ type AdvertisedModel = {
   description?: string | null
 }
 
+function withPiExitData(error: unknown): never {
+  if (error instanceof PiChildExitError) {
+    const details = error.message
+    throw RequestError.internalError({
+      details,
+      // SDK 0.26 logs request errors before serializing them on the private ACP stream.
+      [inspect.custom]: () => ({ details }),
+      toJSON: () => ({ details, stderrTail: error.stderrTail })
+    })
+  }
+  throw error
+}
+
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
 
@@ -324,6 +337,7 @@ export class PiAcpAgent implements ACPAgent {
 
     if (availableModelsErr) {
       this.cleanupFailedNewSession(session.sessionId, state)
+      if (availableModelsErr instanceof PiChildExitError) withPiExitData(availableModelsErr)
       throw RequestError.internalError({}, String((availableModelsErr as Error)?.message ?? availableModelsErr))
     }
 
@@ -352,6 +366,7 @@ export class PiAcpAgent implements ACPAgent {
       configuration = await getSessionConfiguration(session.proc, { state, availableModels })
     } catch (err) {
       this.cleanupFailedNewSession(session.sessionId, state)
+      if (err instanceof PiChildExitError) withPiExitData(err)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
     const { configOptions, models, modes } = configuration
@@ -894,18 +909,7 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const result = await session.prompt(message, images).catch((error: unknown) => {
-      if (error instanceof PiChildExitError) {
-        const details = error.message
-        throw RequestError.internalError({
-          details,
-          // SDK 0.26 logs request errors before serializing them on the private ACP stream.
-          [inspect.custom]: () => ({ details }),
-          toJSON: () => ({ details, stderrTail: error.stderrTail })
-        })
-      }
-      throw error
-    })
+    const result = await session.prompt(message, images).catch(withPiExitData)
 
     // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
     // unless we know this was a cancellation.
@@ -982,7 +986,7 @@ export class PiAcpAgent implements ACPAgent {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
       this.sessions.close(session.sessionId)
-      throw err
+      withPiExitData(err)
     }
     const { configOptions, models, modes } = configuration
     const fileCommands = loadSlashCommands(params.cwd)
@@ -1171,7 +1175,7 @@ export class PiAcpAgent implements ACPAgent {
 
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
-    await setSessionModel(session.proc, params.modelId)
+    await setSessionModel(session.proc, params.modelId).catch(withPiExitData)
     await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
     await session.publishContextUsage()
   }
@@ -1201,19 +1205,21 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     if (configId === MODEL_CONFIG_ID) {
-      await setSessionModel(session.proc, params.value)
+      await setSessionModel(session.proc, params.value).catch(withPiExitData)
       modelChanged = true
     } else if (configId === THOUGHT_LEVEL_CONFIG_ID) {
       if (params.value.length === 0) {
         throw RequestError.invalidParams('Expected nonempty thinking level')
       }
 
-      await session.proc.setThinkingLevel(params.value)
+      await session.proc.setThinkingLevel(params.value).catch(withPiExitData)
     } else {
       throw RequestError.invalidParams(`Unknown config option: ${configId}`)
     }
 
-    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc).catch(
+      withPiExitData
+    )
     // A different model can mean a different context window; refresh it immediately.
     if (modelChanged) await session.publishContextUsage()
     return { configOptions }
