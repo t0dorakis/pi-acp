@@ -32,6 +32,28 @@ function stripAnsi(s: string): string {
 const STDERR_TAIL_BYTES = 8192
 const STDERR_DRAIN_MS = 250
 
+export class PiChildExitError extends Error {
+  constructor(
+    message: string,
+    readonly stderrTail: string
+  ) {
+    super(message)
+  }
+}
+
+function stderrExcerpt(tail: Buffer): string {
+  const startOfFirstLine = tail.length === STDERR_TAIL_BYTES ? tail.indexOf(10) + 1 : 0
+  if (tail.length === STDERR_TAIL_BYTES && startOfFirstLine === 0) return ''
+  const lines = stripVTControlCharacters(tail.subarray(startOfFirstLine).toString('utf8'))
+    .trimEnd()
+    .split('\n')
+    .slice(-50)
+  const bytes = Buffer.from(lines.join('\n'))
+  if (bytes.length <= 4096) return bytes.toString('utf8')
+  const start = bytes.indexOf(10, bytes.length - 4096 - 1)
+  return start < 0 ? '' : bytes.subarray(start + 1).toString('utf8')
+}
+
 function describeStderr(tail: Buffer): string {
   const text = stripVTControlCharacters(tail.toString('utf8')).replaceAll('\\', '/')
   const errors = [
@@ -203,8 +225,9 @@ export class PiRpcProcess {
           clearTimeout(timer)
           child.stderr.off('close', finish)
           const diagnosis = describeStderr(stderrTail)
+          const excerpt = stderrExcerpt(stderrTail)
           stderrTail = Buffer.alloc(0)
-          resolve(new Error(`pi process exited (code=${code}, signal=${signal}); ${diagnosis}`))
+          resolve(new PiChildExitError(`pi process exited (code=${code}, signal=${signal}); ${diagnosis}`, excerpt))
         }
         const timer = setTimeout(finish, STDERR_DRAIN_MS)
         if (child.stderr.closed) finish()
