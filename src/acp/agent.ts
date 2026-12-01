@@ -26,7 +26,8 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
-import { PiRpcProcess } from '../pi-rpc/process.js'
+import { PiChildExitError, PiRpcProcess } from '../pi-rpc/process.js'
+import { inspect } from 'node:util'
 import { listPiSessions, findPiSession } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
@@ -893,7 +894,18 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const result = await session.prompt(message, images)
+    const result = await session.prompt(message, images).catch((error: unknown) => {
+      if (error instanceof PiChildExitError) {
+        const details = error.message
+        throw RequestError.internalError({
+          details,
+          // SDK 0.26 logs request errors before serializing them on the private ACP stream.
+          [inspect.custom]: () => ({ details }),
+          toJSON: () => ({ details, stderrTail: error.stderrTail })
+        })
+      }
+      throw error
+    })
 
     // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
     // unless we know this was a cancellation.

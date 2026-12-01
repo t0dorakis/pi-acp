@@ -13,7 +13,7 @@ const { spawn } = require('node:child_process')
 const exitDuringUsage = process.env.FIXTURE_EXIT_DURING_USAGE === '1'
 function crash() {
   process.stderr.write('x'.repeat(32_768) + '\\n')
-  process.stderr.write('TypeError: secret-fixture-token\\n    at run (/private/path/dist/modes/rpc/rpc-mode.js:660:4)\\n', () => process.exit(1))
+  process.stderr.write('\\x1b[31mFATAL ERROR: Allocation failed - JavaScript heap out of memory\\x1b[0m\\n' + 'x'.repeat(5000) + '\\nlast diagnostic\\n', () => process.exit(1))
 }
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, type } = JSON.parse(line)
@@ -62,6 +62,7 @@ for (const exitDuringUsage of [false, true])
           ...process.env,
           PI_ACP_PI_COMMAND: launcher,
           PI_CODING_AGENT_DIR: root,
+          HELIX_PR_NUMBER: '',
           FIXTURE_EXIT_DURING_USAGE: exitDuringUsage ? '1' : '0'
         },
         stdio: 'pipe'
@@ -98,15 +99,20 @@ for (const exitDuringUsage of [false, true])
         send(4, 'session/prompt', prompt)
         for (const turn of await receive([3, 4])) {
           assert.equal(turn.error?.code, -32603)
-          assert.match(turn.error.data.details, /pi process exited \(code=1, signal=null\).*TypeError.*Pi RPC/)
+          assert.match(
+            turn.error.data.details,
+            /pi process exited \(code=1, signal=null\).*JavaScript heap out of memory/
+          )
+          assert.equal(turn.error.message, 'Internal error')
+          assert.ok(Buffer.byteLength(turn.error.data.stderrTail) <= 4096)
+          assert.ok(turn.error.data.stderrTail.split('\n').length <= 50)
+          assert.match(turn.error.data.stderrTail, /last diagnostic$/)
+          assert.doesNotMatch(turn.error.data.stderrTail, /\x1b/)
         }
         child.stdin.end()
         await closed
         for (const id of [3, 4]) assert.equal(output.filter(line => JSON.parse(line).id === id).length, 1)
-        assert.doesNotMatch(
-          output.join('\n') + Buffer.concat(errors).toString(),
-          /secret-fixture-token|\/private\/path|x{50}/
-        )
+        assert.doesNotMatch(Buffer.concat(errors).toString(), /last diagnostic|x{50}/)
       } finally {
         child.kill()
         await closed
