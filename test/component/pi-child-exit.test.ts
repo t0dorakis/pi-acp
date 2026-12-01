@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -10,16 +10,23 @@ import test from 'node:test'
 const fixture = `
 const readline = require('node:readline')
 const { spawn } = require('node:child_process')
-const exitDuringUsage = process.env.FIXTURE_EXIT_DURING_USAGE === '1'
-const exitDuringSetup = process.env.FIXTURE_EXIT_DURING_SETUP === '1'
+const { appendFileSync } = require('node:fs')
+const phase = process.env.FIXTURE_EXIT_PHASE
+let modelSet = false
 function crash() {
   process.stderr.write('x'.repeat(32_768) + '\\n')
   process.stderr.write('\\x1b[31mFATAL ERROR: Allocation failed - JavaScript heap out of memory\\x1b[0m\\n' + 'x'.repeat(5000) + '\\nlast diagnostic\\n', () => process.exit(1))
 }
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, type } = JSON.parse(line)
-  if (exitDuringSetup && type === 'set_model') return crash()
-  if (exitDuringUsage && type === 'get_session_stats') {
+  appendFileSync(process.env.FIXTURE_RPC_LOG, type + '\\n')
+  if (type === 'set_model') {
+    if (phase === 'model setup') return crash()
+    modelSet = true
+  }
+  if (phase === 'session load' && type === 'get_messages') return crash()
+  if (phase === 'model usage' && modelSet && type === 'get_session_stats') return crash()
+  if (phase === 'usage' && type === 'get_session_stats') {
     // Keep the pipe open past the usage timeout, but let this descendant exit on its own.
     spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1600)'], { stdio: ['ignore', 'ignore', 2] }).unref()
     setTimeout(crash, 900)
@@ -35,15 +42,25 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const reply = JSON.stringify({ type: 'response', id, command: type, success: true, data }) + '\\n'
   process.stdout.write(reply, () => {
     if (type !== 'prompt') return
-    if (exitDuringUsage) throw new Error('Pi received a prompt after the usage request')
+    if (phase === 'usage') throw new Error('Pi received a prompt after the usage request')
     crash()
   })
 })
 `
 
-for (const phase of ['prompt', 'usage', 'model setup'])
+for (const phase of ['prompt', 'usage', 'model setup', 'model usage', 'session load'])
   test(`ACP reports a safe diagnosis exactly once when Pi dies during ${phase}`, { timeout: 5_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), 'pi-acp-exit-'))
+    const rpcLog = join(root, 'rpc.log')
+    const storedSessionId = 'stored-session'
+    if (phase === 'session load') {
+      const sessions = join(root, 'sessions')
+      mkdirSync(sessions)
+      writeFileSync(
+        join(sessions, 'stored.jsonl'),
+        JSON.stringify({ type: 'session', version: 3, id: storedSessionId, cwd: root }) + '\n'
+      )
+    }
     const windows = process.platform === 'win32'
     const launcher = join(root, windows ? 'pi.cmd' : 'pi')
     const script = join(root, 'fixture.cjs')
@@ -61,8 +78,10 @@ for (const phase of ['prompt', 'usage', 'model setup'])
         ...process.env,
         PI_ACP_PI_COMMAND: launcher,
         PI_CODING_AGENT_DIR: root,
-        FIXTURE_EXIT_DURING_USAGE: phase === 'usage' ? '1' : '0',
-        FIXTURE_EXIT_DURING_SETUP: phase === 'model setup' ? '1' : '0'
+        HOME: root,
+        USERPROFILE: root,
+        FIXTURE_RPC_LOG: rpcLog,
+        FIXTURE_EXIT_PHASE: phase
       },
       stdio: 'pipe'
     })
@@ -90,16 +109,28 @@ for (const phase of ['prompt', 'usage', 'model setup'])
     try {
       send(1, 'initialize', { protocolVersion: 1 })
       await receive([1])
-      send(2, 'session/new', { cwd: root, mcpServers: [] })
-      const [session] = await receive([2])
-      assert.ok(session.result?.sessionId, JSON.stringify(session.error))
-      const prompt = { sessionId: session.result.sessionId, prompt: [{ type: 'text', text: 'review' }] }
-      const expected = phase === 'model setup' ? [3] : [3, 4]
-      if (phase === 'model setup') {
-        send(3, 'session/set_config_option', { sessionId: prompt.sessionId, configId: 'model', value: 'fixture/test' })
+      const expected = phase === 'prompt' || phase === 'usage' ? [3, 4] : [3]
+      if (phase === 'session load') {
+        send(3, 'session/load', { sessionId: storedSessionId, cwd: root, mcpServers: [] })
       } else {
-        send(3, 'session/prompt', prompt)
-        send(4, 'session/prompt', prompt)
+        send(2, 'session/new', { cwd: root, mcpServers: [] })
+        const [session] = await receive([2])
+        assert.ok(session.result?.sessionId, JSON.stringify(session.error))
+        const { sessionId } = session.result
+        if (phase === 'model setup' || phase === 'model usage') {
+          // Finish the startup usage query before setting the model.
+          while (true) {
+            const line = await input.next()
+            assert.equal(line.done, false)
+            const message = JSON.parse(line.value!)
+            if (message.params?.update?.sessionUpdate === 'available_commands_update') break
+          }
+          send(3, 'session/set_config_option', { sessionId, configId: 'model', value: 'fixture/test' })
+        } else {
+          const prompt = { sessionId, prompt: [{ type: 'text', text: 'review' }] }
+          send(3, 'session/prompt', prompt)
+          send(4, 'session/prompt', prompt)
+        }
       }
       for (const turn of await receive(expected)) {
         assert.equal(turn.error?.code, -32603)
@@ -108,6 +139,7 @@ for (const phase of ['prompt', 'usage', 'model setup'])
           /pi process exited \(code=1, signal=null\).*JavaScript heap out of memory/
         )
         assert.equal(turn.error.message, 'Internal error')
+        assert.equal(typeof turn.error.data.stderrTail, 'string', 'expected private ACP stderr tail')
         assert.ok(Buffer.byteLength(turn.error.data.stderrTail) <= 4096)
         assert.ok(turn.error.data.stderrTail.split('\n').length <= 50)
         assert.match(turn.error.data.stderrTail, /last diagnostic$/)
@@ -117,6 +149,17 @@ for (const phase of ['prompt', 'usage', 'model setup'])
       await closed
       for (const id of expected) assert.equal(output.filter(line => JSON.parse(line).id === id).length, 1)
       assert.doesNotMatch(Buffer.concat(errors).toString(), /last diagnostic|x{50}/)
+      const commands = readFileSync(rpcLog, 'utf8').trim().split('\n')
+      if (phase === 'model usage') {
+        assert.equal(commands.filter(type => type === 'set_model').length, 1)
+        assert.deepEqual(
+          commands.slice(commands.indexOf('set_model')).filter(type => type === 'get_session_stats'),
+          ['get_session_stats']
+        )
+      } else if (phase === 'session load') {
+        assert.equal(commands.filter(type => type === 'get_messages').length, 1)
+      }
+      if (phase === 'model usage' || phase === 'session load') assert.ok(!commands.includes('prompt'))
     } finally {
       child.kill()
       await closed

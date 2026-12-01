@@ -13,6 +13,7 @@ import { RequestError } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
+  PiChildExitError,
   PiRpcProcess,
   PiRpcSpawnError,
   SESSION_STATS_TIMEOUT_MS,
@@ -467,17 +468,18 @@ export class PiAcpSession {
   /**
    * Best-effort: publish the real pi context-window occupancy as ACP `usage_update`.
    * Queued updates are flushed even when the stats query fails or times out, so callers
-   * can await this before resolving `session/prompt`.
+   * can await this before responding. Request handlers can opt in to reporting child exits.
    */
-  async publishContextUsage(): Promise<void> {
+  async publishContextUsage({ failOnExit = false } = {}): Promise<void> {
     try {
       // Older/stubbed pi processes may not expose the stats RPC at all.
       if (typeof this.proc.getSessionStats === 'function') {
         const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS))
         if (update) this.emit(update)
       }
-    } catch {
-      // Context usage is auxiliary; never fail or delay the turn because of it.
+    } catch (error) {
+      if (failOnExit && error instanceof PiChildExitError) throw error
+      // A regular stats failure does not invalidate the request.
     }
 
     await this.flushEmits()

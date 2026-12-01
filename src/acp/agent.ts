@@ -1003,7 +1003,7 @@ export class PiAcpAgent implements ACPAgent {
     })
 
     // Replay full conversation history.
-    const data = (await proc.getMessages()) as any
+    const data = (await proc.getMessages().catch(withPiExitData)) as { messages?: unknown } | null
     const messages = Array.isArray(data?.messages) ? data.messages : []
 
     for (const m of messages) {
@@ -1176,8 +1176,8 @@ export class PiAcpAgent implements ACPAgent {
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
     await setSessionModel(session.proc, params.modelId).catch(withPiExitData)
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
-    await session.publishContextUsage()
+    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc).catch(withPiExitData)
+    await session.publishContextUsage({ failOnExit: true }).catch(withPiExitData)
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -1221,7 +1221,7 @@ export class PiAcpAgent implements ACPAgent {
       withPiExitData
     )
     // A different model can mean a different context window; refresh it immediately.
-    if (modelChanged) await session.publishContextUsage()
+    if (modelChanged) await session.publishContextUsage({ failOnExit: true }).catch(withPiExitData)
     return { configOptions }
   }
 }
